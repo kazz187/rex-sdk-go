@@ -5,7 +5,7 @@ Show Rex's native pickers and prompts, add command palette actions and keys
 that run Go functions, build workspaces, react to events, and report Program
 Status, all from Go, without writing Lua.
 
-Not affiliated with Superlogical. Tested with rex 1.0.1 (API revision 31).
+Not affiliated with Superlogical. Tested with rex 1.0.2-snapshot.3043 (API revision 37).
 
 ## Setup
 
