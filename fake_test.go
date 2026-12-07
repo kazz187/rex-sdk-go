@@ -1,7 +1,6 @@
 package rex
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,8 +13,7 @@ import (
 
 // The test binary doubles as a fake rex CLI when REXSDK_FAKE_REX is set, so
 // unit tests run without Rex. REXSDK_FAKE_LOG receives each call's arguments
-// and stdin; REXSDK_FAKE_PROMPT is the rexsdk_prompt result; and
-// REXSDK_FAKE_CONFIG is the config dir whose rexsdk_apps the fake "loads".
+// and stdin, and REXSDK_FAKE_PROMPT is the rexsdk_prompt result.
 func TestMain(m *testing.M) {
 	if os.Getenv("REXSDK_FAKE_REX") == "1" {
 		os.Exit(fakeRex(os.Args[1:]))
@@ -80,8 +78,6 @@ func fakeRex(args []string) int {
 		fmt.Println(`{"sessions":[{"session_id":"session:1","label":"work"}]}`)
 	case strings.HasPrefix(cmd, "api call client.list"):
 		fmt.Println(`{"clients":[]}`)
-	case strings.HasPrefix(cmd, "api call server.config_reload"):
-		fmt.Println(`{}`)
 	case strings.HasPrefix(cmd, "api call fail.bad_request"):
 		fmt.Fprintln(os.Stderr, `Error: stream response "control-1" failed: input: validating: block_id is required (status=400 code=bad_request)`)
 		return 1
@@ -94,19 +90,6 @@ func fakeRex(args []string) int {
 			return 1
 		}
 		fmt.Println(p)
-	case strings.HasPrefix(cmd, "actions --json"):
-		actions := []serverAction{{Name: "rexsdk_prompt", Title: "rex-sdk-go: Prompt", Source: "rexsdk.lua:10"}, {Name: "taken", Title: "Taken", Source: "init.lua:3"}}
-		files, _ := filepath.Glob(filepath.Join(os.Getenv("REXSDK_FAKE_CONFIG"), "rexsdk_apps", "*.lua"))
-		for _, f := range files {
-			data, _ := os.ReadFile(f)
-			data = data[bytes.IndexByte(data, '{') : bytes.LastIndexByte(data, '}')+1]
-			var reg struct{ Actions []registryAction }
-			json.Unmarshal(data, &reg)
-			for _, a := range reg.Actions {
-				actions = append(actions, serverAction{Name: a.Name, Title: a.Title, Source: "rexsdk.lua:50"})
-			}
-		}
-		json.NewEncoder(os.Stdout).Encode(map[string]any{"actions": actions})
 	case strings.HasPrefix(cmd, "events --json"):
 		fmt.Println(`{"type":"session_created","payload":{"session":{"session_id":"session:2","label":"new"}}}`)
 		fmt.Println(`{"type":"session_event","payload":{"session_id":"session:2","event":{"type":"block_closed","payload":{"block_id":"block:9"}}}}`)

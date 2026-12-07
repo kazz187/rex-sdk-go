@@ -47,8 +47,9 @@ answer wins. A prompt that gets no answer returns a `*rex.PromptError`
 
 ## Actions
 
-An `App` adds actions to the command palette, and optionally binds a key. You
-install them once; from then on Rex runs your program for each action, and
+An `App` adds actions to the command palette, and optionally binds a key. A
+line in init.lua adds the program; from then on Rex runs it to list the actions
+each time it loads its configuration, and again for each action, where
 `HandleAction` runs the handler. The program doesn't keep running.
 
 ```go
@@ -70,7 +71,7 @@ app.Action(rex.Action{
 	},
 })
 
-// First thing in main: Rex started this process to run an action.
+// First thing in main: Rex started this process to list or run the actions.
 if ok, err := app.HandleAction(ctx); ok {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err) // shown in Rex
@@ -78,13 +79,19 @@ if ok, err := app.HandleAction(ctx); ok {
 	}
 	return
 }
-switch os.Args[1] {
-case "install":
-	err = app.Install(ctx) // records this binary's path; run it again after moving it
-case "uninstall":
-	err = app.Uninstall(ctx)
-}
 ```
+
+```lua
+-- init.lua
+local rexsdk = require("rexsdk")
+rexsdk.app("~/go/bin/interfaces")                     -- a built binary, not go run
+rexsdk.app({ "~/go/bin/tool", "--profile", "work" })  -- with arguments
+```
+
+Run `rex config reload` after adding a line or changing a program's actions.
+An action's key is skipped when init.lua binds it above the line; below it,
+`rex.bind` and `rex.unbind` work on the actions by name. When a program's
+actions are missing, `rex config check` says why.
 
 ## Events
 
@@ -148,22 +155,27 @@ In a TUI, write `ProgramStatus.Sequence()` through the framework instead.
 ## Remote hosts
 
 `rex.NewClient(rex.WithServer("devbox"))` works like `rex -S devbox`: calls,
-events, and prompts go to that host. `Install` must run on the server's
-machine: it lists the actions next to that machine's init.lua, and Rex runs the
-program there.
+events, and prompts go to that host. A program with actions goes in the
+server's init.lua, on the server's machine: Rex runs it there.
 
 ## How it works and limitations
 
 - Every call runs the `rex` CLI (`rex api call`, `rex events --json`, `rex do`),
   which is Rex's documented interface. Rex's wire protocol is not.
-- `Install` writes `rexsdk_apps/<app>.lua` next to init.lua, with the program's
-  path, and reloads the config; `rexsdk.lua` defines the actions from it.
-  Running an action makes Rex start the program on the server's machine with
+- Each time Rex loads its configuration, `rexsdk.app` runs the program with
+  `REXSDK_DESCRIBE` set, for at most 5 seconds. `HandleAction` writes the
+  actions as a Lua module in the user's cache directory (`rex-sdk-go/`) and
+  prints its path, and `rexsdk.lua` requires it. Rex apps fetch the keymap
+  again only when the configuration hash changes, and the hash covers required
+  modules, so changed actions reach them on reload.
+- Running an action makes Rex start the program on the server's machine with
   the request in `REXSDK_ACTION` and the server's address in `REXSDK_SERVER`,
-  which `NewClient` uses by default, and wait for it. rex-sdk-go only sets
-  `REXSDK_` variables and leaves Rex's own `REX_` ones alone. Rex keeps handling other actions meanwhile, so the handler's own
-  prompts work. A non-zero exit fails the action with the program's stderr. A
-  handler can't return a value to Rex.
+  which `NewClient` uses by default, and wait for it. `rexsdk install` records
+  the rex CLI it finds, which actions pass in `REXSDK_REX`, for servers whose
+  PATH lacks it. rex-sdk-go only sets `REXSDK_` variables and leaves Rex's own
+  `REX_` ones alone. Rex keeps handling other actions meanwhile, so the
+  handler's own prompts work. A non-zero exit fails the action with the
+  program's stderr. A handler can't return a value to Rex.
 - Rex doesn't replay events. After a reconnect a subscription delivers
   `StreamRestartedEvent`; refresh any state you keep.
 - `Eval` scripts run in the CLI, on this machine, and can't show prompts.

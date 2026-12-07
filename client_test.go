@@ -1,9 +1,11 @@
 package rex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -148,77 +150,136 @@ func TestSubscribe(t *testing.T) {
 	}
 }
 
-func TestInstall(t *testing.T) {
-	c := fakeClient(t)
+func TestDescribe(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("REXSDK_FAKE_CONFIG", dir)
+	userCacheDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() { userCacheDir = os.UserCacheDir })
 	h := func(context.Context, ActionRequest) error { return nil }
-	app := NewApp(c, "test")
-	app.ConfigDir = dir
-	app.Command = []string{"/opt/test", "serve"}
+	app := NewApp(nil, "test")
 	app.Action(Action{Name: "hello", Title: "Hello", Key: "alt+cmd+h", Handler: h})
+	app.Action(Action{Name: "bye", Title: "Bye ]] ]=]", Category: "Other", Handler: h})
 
-	reloads := func() int {
-		n := 0
-		for _, call := range fakeCalls(t) {
-			if strings.Contains(strings.Join(call.Args, " "), "server.config_reload") {
-				n++
-			}
+	describe := func() (string, string) {
+		t.Helper()
+		t.Setenv(describeEnv, "1")
+		var ok bool
+		var err error
+		out := captureStdout(t, func() { ok, err = app.HandleAction(context.Background()) })
+		if !ok || err != nil {
+			t.Fatalf("HandleAction = %v, %v", ok, err)
 		}
-		return n
+		if _, set := os.LookupEnv(describeEnv); set {
+			t.Error("the describe request stays in the environment")
+		}
+		path, found := strings.CutPrefix(strings.TrimSpace(out), moduleMarker)
+		if !found {
+			t.Fatalf("output = %q", out)
+		}
+		return path, out
 	}
-	if err := app.Install(context.Background()); err != nil {
-		t.Fatal(err)
+	path, _ := describe()
+	if filepath.Dir(path) != filepath.Join(dir, "rex-sdk-go") || !strings.HasPrefix(filepath.Base(path), "test-") {
+		t.Errorf("module path = %s", path)
 	}
-	path := filepath.Join(dir, "rexsdk_apps", "test.lua")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := readRegistry(data)
-	if err != nil || r.Name != "test" || !reflect.DeepEqual(r.Command, []string{"/opt/test", "serve"}) || r.Rex == "" ||
-		len(r.Actions) != 1 || r.Actions[0].Key != "alt+cmd+h" || r.Actions[0].Category != "test" {
-		t.Errorf("registry = %s (%v)", data, err)
-	}
-	if n := reloads(); n != 1 {
-		t.Errorf("%d reloads after the first install", n)
-	}
-	// Unchanged: no reload.
-	if err := app.Install(context.Background()); err != nil {
+	var r registry
+	if err := json.Unmarshal(data[bytes.IndexByte(data, '{'):bytes.LastIndexByte(data, '}')+1], &r); err != nil {
 		t.Fatal(err)
 	}
-	if n := reloads(); n != 1 {
-		t.Errorf("%d reloads after installing again", n)
+	want := registry{Name: "test", Actions: []registryAction{
+		{Name: "bye", Title: "Bye ]] ]=]", Category: "Other"},
+		{Name: "hello", Title: "Hello", Category: "test", Key: "alt+cmd+h"},
+	}}
+	if !reflect.DeepEqual(r, want) {
+		t.Errorf("module = %s", data)
+	}
+	if !bytes.Contains(data, []byte("rex.json.decode([==[")) {
+		t.Errorf("the long string doesn't fit the titles: %s", data)
 	}
 
-	// Another app can't take an action that is already defined.
-	other := NewApp(c, "other")
-	other.ConfigDir = dir
-	other.Command = []string{"/opt/other"}
-	other.Action(Action{Name: "hello", Title: "Hello", Handler: h})
-	if err := other.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "already defined") {
-		t.Errorf("installing a taken action: %v", err)
+	// Unchanged: not written again, so the module keeps its time.
+	old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	os.Chtimes(path, old, old)
+	if again, _ := describe(); again != path {
+		t.Errorf("second path = %s, want %s", again, path)
 	}
-	other = NewApp(c, "other")
-	other.ConfigDir = dir
-	other.Command = []string{"/opt/other"}
-	other.Action(Action{Name: "taken", Title: "Taken", Handler: h})
-	if err := other.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "init.lua:3") {
-		t.Errorf("installing an init.lua action: %v", err)
+	if fi, err := os.Stat(path); err != nil || !fi.ModTime().Equal(old) {
+		t.Errorf("module written again: %v", err)
 	}
 
-	if err := app.Uninstall(context.Background()); err != nil {
+	// Another init.lua line for the same program gets its own module.
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	os.Args = append([]string{args[0], "--other"}, args[1:]...)
+	if other, _ := describe(); other == path {
+		t.Error("different arguments share a module")
+	}
+
+	empty := NewApp(nil, "empty")
+	if err := empty.describe(io.Discard); err == nil {
+		t.Error("an app without actions described itself")
+	}
+	bad := NewApp(nil, "Bad Name")
+	bad.Action(Action{Name: "x", Title: "X", Handler: h})
+	if err := bad.describe(io.Discard); err == nil {
+		t.Error("an invalid app name described itself")
+	}
+}
+
+func TestInstallModule(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Errorf("registry left behind: %v", err)
+	t.Setenv(rexEnv, exe)
+	path, err := Install(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n := reloads(); n != 2 {
-		t.Errorf("%d reloads after uninstall", n)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := app.Uninstall(context.Background()); err != nil {
-		t.Errorf("second uninstall: %v", err)
+	if !strings.Contains(string(data), "local rex_cli = [["+exe+"]]\n") {
+		t.Errorf("the module doesn't record %s", exe)
 	}
+	if strings.Replace(string(data), "[["+exe+"]]", `""`, 1) != LuaModule() {
+		t.Error("Install changed more than the rex CLI line")
+	}
+}
+
+func TestLuaString(t *testing.T) {
+	for s, want := range map[string]string{
+		"/usr/bin/rex": "[[/usr/bin/rex]]",
+		"a]]b":         "[=[a]]b]=]",
+		"a]=]b]":       "[==[a]=]b]]==]",
+		"x]":           "[=[x]]=]",
+	} {
+		if got := luaString(s); got != want {
+			t.Errorf("luaString(%q) = %s, want %s", s, got, want)
+		}
+	}
+}
+
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = stdout }()
+	f()
+	w.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 func TestHandleAction(t *testing.T) {

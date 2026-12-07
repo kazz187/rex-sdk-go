@@ -26,7 +26,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "rexsdk:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Wrote %s\n\nIf init.lua doesn't load it yet, add this line to init.lua:\n\n    require(\"rexsdk\")\n\nThen run: rex config reload\n", path)
+		fmt.Printf("Wrote %s\n\nIf init.lua doesn't load it yet, add this line to init.lua:\n\n    require(\"rexsdk\")\n\nA program with actions takes one more line, such as:\n\n    require(\"rexsdk\").app(\"~/go/bin/myapp\")\n\nThen run: rex config reload\n", path)
 	case "lua":
 		fmt.Print(rex.LuaModule())
 	default:

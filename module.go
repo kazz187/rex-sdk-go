@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 //go:embed lua/rexsdk.lua
@@ -42,7 +43,9 @@ func ConfigDir() (string, error) {
 // once, then run `rex config reload`.
 //
 // Native UI (Pick, Input, Confirm) and App actions need the module, because
-// Rex only shows prompts for actions defined in its configuration.
+// Rex only shows prompts for actions defined in its configuration. The module
+// records the rex CLI found here, for programs that Rex runs for actions with
+// a PATH that lacks it.
 func Install(dir string) (string, error) {
 	if dir == "" {
 		var err error
@@ -53,8 +56,23 @@ func Install(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
+	module := luaModule
+	if c, err := NewClient(); err == nil {
+		if bin, err := filepath.Abs(c.bin); err == nil {
+			module = strings.Replace(module, `local rex_cli = ""`, "local rex_cli = "+luaString(bin), 1)
+		}
+	}
 	path := filepath.Join(dir, "rexsdk.lua")
-	return path, writeFileAtomic(path, []byte(luaModule))
+	return path, writeFileAtomic(path, []byte(module))
+}
+
+// luaString returns s as a Lua long string, which takes it literally.
+func luaString(s string) string {
+	eq := ""
+	for strings.Contains(s+"]", "]"+eq+"]") {
+		eq += "="
+	}
+	return "[" + eq + "[" + s + "]" + eq + "]"
 }
 
 func writeFileAtomic(path string, data []byte) error {

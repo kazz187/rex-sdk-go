@@ -1,11 +1,17 @@
 -- rex-sdk-go support module, written by `rexsdk install`. Do not edit.
--- Load it from init.lua with:  require("rexsdk")
+-- Load it from init.lua, and add a line for each Go program with actions:
+--
+--   local rexsdk = require("rexsdk")
+--   rexsdk.app("~/go/bin/myapp")
 --
 -- It defines rexsdk_prompt, which shows rex.ui prompts for Go programs, and
--- the actions that Go programs install in rexsdk_apps/*.lua. Those are loaded
--- with require, so that apps see the keymap change when they change.
+-- the actions of the programs passed to rexsdk.app.
 
-local here = (debug.getinfo(1, "S").source:gsub("^@", "")):match("^(.*[/\\])") or "./"
+local M = {}
+
+-- The rex CLI that `rexsdk install` found, for programs that don't find rex
+-- in the server's PATH.
+local rex_cli = ""
 
 rex.action{
   name        = "rexsdk_prompt",
@@ -31,10 +37,70 @@ local function server_address()
   end
 end
 
--- Each action runs the Go program with the request in REXSDK_ACTION and waits
--- for it. Only REXSDK_ variables are set; Rex's own REX_ ones are left alone. The server keeps handling other actions meanwhile, including the
--- program's own prompts. A failure shows the program's stderr.
-local function define(app)
+-- Shown by `rex config check` and in the server's log.
+local function warn(msg)
+  pcall(function() io.stderr:write("rexsdk: " .. msg .. "\n") end)
+end
+
+local function argv_of(command)
+  local argv = {}
+  if type(command) == "string" then
+    argv[1] = command
+  elseif type(command) == "table" then
+    for i, v in ipairs(command) do argv[i] = tostring(v) end
+  end
+  if argv[1] and argv[1]:sub(1, 2) == "~/" then
+    local home = os.getenv("HOME") or os.getenv("USERPROFILE")
+    if home then argv[1] = home .. argv[1]:sub(2) end
+  end
+  return argv
+end
+
+-- Asks the program for its actions. It writes them as a Lua module and prints
+-- the module's path, which is required, not read: Rex's configuration hash
+-- covers required modules, and Rex apps fetch the keymap again only when the
+-- hash changes. So a program whose actions change updates them on reload.
+local loads = 0
+local function describe(argv)
+  local r, err = rex.exec(argv, { env = { REXSDK_DESCRIBE = "1" }, timeout = 5 })
+  if r == nil then return nil, tostring(err) end -- names the program
+  if not r.ok then
+    local msg = (r.stderr or ""):gsub("%s+$", "")
+    if msg == "" then msg = "exited with status " .. tostring(r.code) end
+    return nil, argv[1] .. ": " .. msg
+  end
+  local path
+  for p in (r.stdout or ""):gmatch("rexsdk%-module: ([^\r\n]+)") do path = p end
+  if path == nil then
+    return nil, argv[1] .. ": it listed no actions; does main call HandleAction first?"
+  end
+  loads = loads + 1
+  local saved = package.path
+  package.path = path -- a template without "?" names this one file
+  local ok, app = pcall(require, "rexsdk_app_" .. loads)
+  package.path = saved
+  if not ok then return nil, tostring(app) end
+  if type(app) ~= "table" then return nil, path .. ": no actions" end
+  return app
+end
+
+-- app adds a Go program's actions to Rex: command is the program's path, or
+-- a table of its path and arguments. Each action runs the program with the
+-- request in REXSDK_ACTION and waits for it. Only REXSDK_ variables are set;
+-- Rex's own REX_ ones are left alone. The server keeps handling other actions
+-- meanwhile, including the program's own prompts. A failure shows the
+-- program's stderr. It returns true when the actions were added.
+function M.app(command)
+  local argv = argv_of(command)
+  if argv[1] == nil then
+    warn("rexsdk.app needs a program path")
+    return false
+  end
+  local app, err = describe(argv)
+  if app == nil then
+    warn(err)
+    return false
+  end
   for _, a in ipairs(app.actions or {}) do
     rex.action{
       name        = a.name,
@@ -42,10 +108,10 @@ local function define(app)
       description = a.description,
       category    = a.category,
       run         = function(ctx, args)
-        local r, err = rex.exec(app.command, { env = {
+        local r, err = rex.exec(argv, { env = {
           REXSDK_ACTION = rex.json.encode({ action = a.name, args = args, ctx = ctx }),
           REXSDK_SERVER = server_address() or false,
-          REXSDK_REX    = app.rex or false,
+          REXSDK_REX    = rex_cli ~= "" and rex_cli or false,
         } })
         if r == nil then error(app.name .. ": " .. tostring(err), 0) end
         if not r.ok then
@@ -55,20 +121,12 @@ local function define(app)
         end
       end,
     }
-    -- Never take a key that init.lua already binds.
+    -- Never take a key that init.lua binds above this line.
     if a.key and #rex.bindings{ key = a.key } == 0 then
       rex.bind(a.key, a.name)
     end
   end
+  return true
 end
 
-local ls = rex.exec({ "ls", here .. "rexsdk_apps" })
-if ls ~= nil and ls.ok then
-  for file in ls.stdout:gmatch("[^\n]+") do
-    local name = file:match("^([%w_-]+)%.lua$")
-    if name then
-      local ok, app = pcall(require, "rexsdk_apps." .. name)
-      if ok and type(app) == "table" then define(app) end
-    end
-  end
-end
+return M

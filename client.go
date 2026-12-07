@@ -35,8 +35,9 @@ type Option func(*Client)
 func WithServer(server string) Option { return func(c *Client) { c.server = server } }
 
 // WithBinary sets the path of the rex CLI. The default is the rex recorded by
-// App.Install when Rex runs this program for an action (REXSDK_REX), else rex
-// from PATH, or from REX_BIN_DIR, which Rex sets in its terminals.
+// Install (rexsdk install) when Rex runs this program for an action
+// (REXSDK_REX), else rex from PATH, or from REX_BIN_DIR, which Rex sets in its
+// terminals.
 func WithBinary(path string) Option { return func(c *Client) { c.bin = path } }
 
 // NewClient returns a Client. It fails only when the rex CLI can't be found.

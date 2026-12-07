@@ -3,8 +3,12 @@
 // floating pane about it. It needs the rexsdk module (rexsdk install).
 //
 //	go build -o ~/bin/rex-action-example ./examples/action
-//	rex-action-example install     # Rex runs the binary for each action
-//	rex-action-example uninstall
+//
+// Then add it to init.lua, with its arguments if any, and run rex config reload:
+//
+//	local rexsdk = require("rexsdk")
+//	rexsdk.app("~/bin/rex-action-example")
+//	rexsdk.app({ "~/bin/rex-action-example", "-key", "alt+cmd+j" })  -- or this
 package main
 
 import (
@@ -20,7 +24,7 @@ import (
 )
 
 func main() {
-	key := flag.String("key", "alt+cmd+k", "shortcut for the action, used by install")
+	key := flag.String("key", "alt+cmd+k", "shortcut for the action")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -61,7 +65,7 @@ func main() {
 		},
 	})
 
-	// Rex started this process to run an action.
+	// Rex started this process to list or run the actions.
 	if ok, err := app.HandleAction(ctx); ok {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err) // shown in Rex
@@ -70,19 +74,7 @@ func main() {
 		return
 	}
 
-	switch flag.Arg(0) {
-	case "install":
-		err = app.Install(ctx)
-		if err == nil {
-			log.Printf("installed: open the command palette and run Search Interfaces, or press %s", *key)
-		}
-	case "uninstall":
-		err = app.Uninstall(ctx)
-	default:
-		fmt.Fprintln(os.Stderr, "usage: rex-action-example [-key KEY] install | uninstall")
-		os.Exit(2)
-	}
-	if err != nil {
-		log.Fatal(err)
-	}
+	exe, _ := os.Executable()
+	fmt.Fprintf(os.Stderr, "Rex runs this program. Add it to init.lua, and run rex config reload:\n\n    require(\"rexsdk\").app(%q)\n", exe)
+	os.Exit(2)
 }
