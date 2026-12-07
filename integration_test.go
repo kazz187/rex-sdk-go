@@ -153,42 +153,54 @@ func TestIntegration(t *testing.T) {
 	})
 
 	t.Run("action", func(t *testing.T) {
-		// Rex runs this test binary for the action; see TestActionHelper.
+		// Rex runs this test binary to list the action and to run it; see
+		// TestActionHelper.
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
 		}
 		out := filepath.Join(dir, "action.json")
-		app := NewApp(c, "it")
-		app.ConfigDir = dir
-		app.Command = []string{exe, "-test.run=^TestActionHelper$", out}
-		app.Action(Action{Name: "it_hello", Title: "IT: Hello", Key: "alt+cmd+f12", Handler: func(context.Context, ActionRequest) error { return nil }})
-		configHash := func() string {
-			var km struct{ Config struct{ Hash string } }
-			if err := c.Call(ctx, "client.keymap", nil, &km); err != nil {
+		writeConfig := func(lua string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, "init.lua"), []byte(lua), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			return km.Config.Hash
+			if err := c.Call(ctx, "server.config_reload", nil, nil); err != nil {
+				t.Fatal(err)
+			}
 		}
-		hashBefore := configHash()
-		if err := app.Install(ctx); err != nil {
-			t.Fatal(err)
-		}
-		// Rex apps only fetch a new keymap when the hash changes.
-		if configHash() == hashBefore {
-			t.Error("installing actions didn't change the configuration hash")
-		}
-		var keymap struct {
+		type keymap struct {
+			Config   struct{ Hash string }
 			Bindings []struct {
 				Keys   []string
 				Action string
 			}
+			Actions []struct{ Name, Title, Category string }
 		}
-		if err := c.Call(ctx, "client.keymap", nil, &keymap); err != nil {
-			t.Fatal(err)
+		getKeymap := func() (km keymap) {
+			t.Helper()
+			if err := c.Call(ctx, "client.keymap", nil, &km); err != nil {
+				t.Fatal(err)
+			}
+			return km
+		}
+		title := func(km keymap) string {
+			for _, a := range km.Actions {
+				if a.Name == "it_hello" {
+					return a.Title + " / " + a.Category
+				}
+			}
+			return ""
+		}
+
+		writeConfig(fmt.Sprintf("local rexsdk = require(\"rexsdk\")\nassert(rexsdk.app({ %s, \"-test.run=^TestActionHelper$\", %s }))\nassert(not rexsdk.app(\"/nonexistent/app\"))\n",
+			luaString(exe), luaString(out)))
+		km := getKeymap()
+		if got := title(km); got != "IT: Hello / it" {
+			t.Errorf("action = %q", got)
 		}
 		bound := false
-		for _, b := range keymap.Bindings {
+		for _, b := range km.Bindings {
 			bound = bound || b.Action == "it_hello"
 		}
 		if !bound {
@@ -206,11 +218,12 @@ func TestIntegration(t *testing.T) {
 			Req      ActionRequest
 			Sessions int
 			Reason   string
+			Rex      string
 		}
 		json.Unmarshal(data, &r)
 		// The handler reached this server, and its prompt didn't deadlock
 		// with the action that waits for it.
-		if r.Req.Action != "it_hello" || r.Req.Origin != "api" || string(r.Req.Args) != `{"q":"x"}` || r.Sessions != 1 || r.Reason != "no_client" {
+		if r.Req.Action != "it_hello" || r.Req.Origin != "api" || string(r.Req.Args) != `{"q":"x"}` || r.Sessions != 1 || r.Reason != "no_client" || r.Rex == "" {
 			t.Errorf("handler saw %s", data)
 		}
 
@@ -220,12 +233,26 @@ func TestIntegration(t *testing.T) {
 			t.Errorf("failing handler: %v", err)
 		}
 
-		if err := app.Uninstall(ctx); err != nil {
+		// The program changes its actions: a reload shows them, and changes
+		// the configuration hash, so Rex apps fetch the keymap again.
+		if err := os.WriteFile(out+".title", []byte("IT: Hello again"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := c.Call(ctx, "server.config_reload", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		km2 := getKeymap()
+		if got := title(km2); got != "IT: Hello again / it" {
+			t.Errorf("after the change: action = %q", got)
+		}
+		if km2.Config.Hash == km.Config.Hash {
+			t.Error("changing the actions didn't change the configuration hash")
+		}
+
+		writeConfig(`require("rexsdk")` + "\n")
 		err = c.Invoke(ctx, "it_hello", nil, nil)
 		if !errors.As(err, &e) || !strings.Contains(e.Message, "no action named") {
-			t.Errorf("after Uninstall: %v", err)
+			t.Errorf("after removing the line: %v", err)
 		}
 	})
 
@@ -237,16 +264,21 @@ func TestIntegration(t *testing.T) {
 // TestActionHelper is the program Rex runs for TestIntegration's action. It
 // skips unless Rex started it.
 func TestActionHelper(t *testing.T) {
-	if os.Getenv(actionEnv) == "" {
+	if os.Getenv(actionEnv) == "" && os.Getenv(describeEnv) == "" {
 		t.Skip("run by TestIntegration")
 	}
 	out := flag.Arg(0)
+	userCacheDir = func() (string, error) { return filepath.Dir(out), nil }
+	title := "IT: Hello"
+	if data, err := os.ReadFile(out + ".title"); err == nil {
+		title = string(data)
+	}
 	c, err := NewClient()
 	if err != nil {
 		t.Fatal(err)
 	}
 	app := NewApp(c, "it")
-	app.Action(Action{Name: "it_hello", Title: "IT: Hello", Handler: func(ctx context.Context, req ActionRequest) error {
+	app.Action(Action{Name: "it_hello", Title: title, Key: "alt+cmd+f12", Handler: func(ctx context.Context, req ActionRequest) error {
 		if string(req.Args) == `{"fail":true}` {
 			return errors.New("boom")
 		}
@@ -259,7 +291,7 @@ func TestActionHelper(t *testing.T) {
 		if pe := (*PromptError)(nil); errors.As(err, &pe) {
 			reason = pe.Reason
 		}
-		data, _ := json.Marshal(map[string]any{"req": req, "sessions": len(ss), "reason": reason})
+		data, _ := json.Marshal(map[string]any{"req": req, "sessions": len(ss), "reason": reason, "rex": os.Getenv(rexEnv)})
 		return os.WriteFile(out, data, 0o644)
 	}})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

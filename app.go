@@ -3,9 +3,11 @@ package rex
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -39,26 +41,22 @@ type ActionRequest struct {
 // App adds a program's actions to Rex and runs their handlers, and runs
 // event handlers.
 //
-// Install lists the actions once, in rexsdk_apps/<name>.lua next to Rex's
-// init.lua, and reloads Rex's configuration; they stay until Uninstall. Each
-// time someone runs one, Rex starts the program (Command) on the server's
-// machine with the request in its environment and waits for it to exit. The
-// program calls HandleAction first thing, which runs the handler. Handlers
+// A line in Rex's init.lua adds the program's actions:
+//
+//	require("rexsdk").app("/path/to/program")
+//
+// Each time Rex loads its configuration, it runs the program once to list the
+// actions. Each time someone runs one, Rex runs the program again, with the
+// request in its environment, on the server's machine, and waits for it to
+// exit. The program calls HandleAction first thing, which does both. Handlers
 // may call any Client method, including Pick and Input. A handler's error,
 // written to stderr with a non-zero exit, is the action's error in Rex.
 //
 // Actions need the rexsdk Lua module (see the package Install).
 type App struct {
 	Client *Client
-	Name   string // lowercase letters, digits, '-', and '_'
+	Name   string // the default Category, and the prefix of errors in Rex
 
-	// Command is what Rex runs for an action. Empty means this program's
-	// executable, which must stay where it is: install a built binary, not
-	// one from go run.
-	Command []string
-	// ConfigDir is where init.lua and the rexsdk module live. Empty means
-	// ConfigDir().
-	ConfigDir string
 	// OnError receives event handler errors and panics. Nil logs them.
 	OnError func(error)
 
@@ -66,8 +64,8 @@ type App struct {
 	actions  map[string]Action
 }
 
-// NewApp returns an App named name. The name names the file that lists its
-// actions, so it must be unique among the programs that use rex-sdk-go.
+// NewApp returns an App named name, such as "interfaces": lowercase letters,
+// digits, '-', and '_'.
 func NewApp(c *Client, name string) *App {
 	return &App{Client: c, Name: name, actions: map[string]Action{}}
 }
@@ -109,16 +107,20 @@ func (a *App) Action(act Action) {
 
 // The rexsdk module runs a program for an action with these variables set:
 // the request, the address of the server that runs the action, and the rex
-// CLI recorded by Install. NewClient defaults to the last two.
+// CLI recorded by Install. NewClient defaults to the last two. It sets
+// describeEnv instead to list the program's actions.
 const (
-	actionEnv = "REXSDK_ACTION"
-	serverEnv = "REXSDK_SERVER"
-	rexEnv    = "REXSDK_REX"
+	actionEnv   = "REXSDK_ACTION"
+	serverEnv   = "REXSDK_SERVER"
+	rexEnv      = "REXSDK_REX"
+	describeEnv = "REXSDK_DESCRIBE"
 )
 
-// HandleAction runs the handler of the action that Rex started this process
-// for, and reports true. It reports false, and does nothing, when Rex didn't
-// start the process for an action. Call it before anything else in main:
+// HandleAction does what Rex started this process for, and reports true: it
+// runs the handler of an action, or lists the actions for Rex. It reports
+// false, and does nothing, when Rex didn't start the process. Call it before
+// anything else in main, because Rex runs the program each time it loads its
+// configuration:
 //
 //	if ok, err := app.HandleAction(ctx); ok {
 //		if err != nil {
@@ -128,6 +130,10 @@ const (
 //		return
 //	}
 func (a *App) HandleAction(ctx context.Context) (bool, error) {
+	if _, ok := os.LookupEnv(describeEnv); ok {
+		os.Unsetenv(describeEnv)
+		return true, a.describe(os.Stdout)
+	}
 	data, ok := os.LookupEnv(actionEnv)
 	if !ok {
 		return false, nil
@@ -148,7 +154,7 @@ func (a *App) HandleAction(ctx context.Context) (bool, error) {
 	}
 	act, ok := a.actions[req.Action]
 	if !ok {
-		return true, fmt.Errorf("rex: %s has no action %q; install it again", a.Name, req.Action)
+		return true, fmt.Errorf("rex: %s has no action %q; run rex config reload", a.Name, req.Action)
 	}
 	if s := string(req.Args); s == "[]" || s == "null" { // Lua can't tell {} from []
 		req.Args = nil
@@ -177,57 +183,30 @@ type registryAction struct {
 
 type registry struct {
 	Name    string           `json:"name"`
-	Command []string         `json:"command"`
-	Rex     string           `json:"rex,omitempty"`
 	Actions []registryAction `json:"actions"`
 }
 
-// Install lists the App's actions in Rex, so they appear in the command
-// palette, and their keys are bound, until Uninstall. It reloads Rex's
-// configuration only when the list changed, and must run on the server's
-// machine. Run it again after changing the actions or moving the program.
-func (a *App) Install(ctx context.Context) error {
+// moduleMarker starts the line that gives the rexsdk module the path of the
+// module that lists the actions. Anything else the program prints is ignored.
+const moduleMarker = "rexsdk-module: "
+
+// userCacheDir is os.UserCacheDir, replaced in tests.
+var userCacheDir = os.UserCacheDir
+
+// describe writes the App's actions as a Lua module in the user's cache
+// directory, and prints its path to w for the rexsdk module, which requires
+// it. A file, not the output, carries them because Rex's configuration hash
+// covers the modules that init.lua requires, and Rex apps fetch the keymap
+// again only when the hash changes.
+func (a *App) describe(w io.Writer) error {
 	if !appNameRE.MatchString(a.Name) {
 		return fmt.Errorf("rex: invalid app name %q", a.Name)
 	}
 	if len(a.actions) == 0 {
 		return errors.New("rex: the app has no actions")
 	}
-	command := a.Command
-	if len(command) == 0 {
-		exe, err := executable()
-		if err != nil {
-			return err
-		}
-		command = []string{exe}
-	}
-	path, err := a.registryPath()
-	if err != nil {
-		return err
-	}
-	existing, err := a.serverActions(ctx)
-	if err != nil {
-		return err
-	}
-	if _, ok := existing["rexsdk_prompt"]; !ok {
-		return ErrModuleNotInstalled
-	}
-
-	old, _ := os.ReadFile(path)
-	owned := map[string]bool{}
-	if r, err := readRegistry(old); err == nil {
-		for _, act := range r.Actions {
-			owned[act.Name] = true
-		}
-	}
-	reg := registry{Name: a.Name, Command: command}
-	if bin, err := filepath.Abs(a.Client.bin); err == nil {
-		reg.Rex = bin // for programs that don't find rex in PATH
-	}
+	reg := registry{Name: a.Name}
 	for _, act := range a.actions {
-		if s, ok := existing[act.Name]; ok && !owned[act.Name] {
-			return fmt.Errorf("rex: action %q is already defined at %s", act.Name, s.Source)
-		}
 		cat := act.Category
 		if cat == "" {
 			cat = a.Name
@@ -239,55 +218,26 @@ func (a *App) Install(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
-	loaded := func(m map[string]serverAction) bool {
-		for _, act := range a.actions {
-			if s, ok := m[act.Name]; !ok || s.Title != act.Title {
-				return false
-			}
-		}
-		return true
-	}
-	if bytes.Equal(old, data) && loaded(existing) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := writeFileAtomic(path, data); err != nil {
-		return err
-	}
-	if err := a.reload(ctx); err != nil {
-		return err
-	}
-	if now, err := a.serverActions(ctx); err != nil || !loaded(now) {
-		if old != nil {
-			writeFileAtomic(path, old)
-		} else {
-			os.Remove(path)
-		}
-		a.reload(ctx)
-		if err == nil {
-			err = fmt.Errorf("rex: the server didn't load the actions in %s; it must run on this machine and read its configuration from %s", path, filepath.Dir(filepath.Dir(path)))
-		}
-		return err
-	}
-	return nil
-}
-
-// Uninstall removes the App's actions and keys from Rex.
-func (a *App) Uninstall(ctx context.Context) error {
-	path, err := a.registryPath()
+	dir, err := userCacheDir()
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+	// One file for each init.lua line, which gives the program its arguments.
+	sum := sha256.Sum256([]byte(strings.Join(os.Args, "\x00")))
+	path := filepath.Join(dir, "rex-sdk-go", fmt.Sprintf("%s-%x.lua", a.Name, sum[:8]))
+	if strings.ContainsAny(path, "?;\r\n") { // the module loads it as a package.path template
+		return fmt.Errorf("rex: can't list the actions in %q", path)
 	}
-	return a.reload(ctx)
+	if old, err := os.ReadFile(path); err != nil || !bytes.Equal(old, data) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(path, data); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintf(w, "%s%s\n", moduleMarker, path)
+	return err
 }
 
 // Run runs the event handlers until ctx is cancelled, and then returns nil.
@@ -337,65 +287,6 @@ func safely(f func() error) (err error) {
 	return f()
 }
 
-func (a *App) registryPath() (string, error) {
-	if !appNameRE.MatchString(a.Name) {
-		return "", fmt.Errorf("rex: invalid app name %q", a.Name)
-	}
-	dir := a.ConfigDir
-	if dir == "" {
-		var err error
-		if dir, err = ConfigDir(); err != nil {
-			return "", err
-		}
-	}
-	return filepath.Join(dir, "rexsdk_apps", a.Name+".lua"), nil
-}
-
-func (a *App) reload(ctx context.Context) error {
-	if err := a.Client.Call(ctx, "server.config_reload", nil, nil); err != nil {
-		return fmt.Errorf("rex: reloading the configuration: %w", err)
-	}
-	return nil
-}
-
-// executable returns this program's path, refusing go run's temporary
-// binaries, which are gone by the time Rex runs an action.
-func executable() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	if p, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = p
-	}
-	if strings.Contains(exe, string(filepath.Separator)+"go-build") {
-		return "", fmt.Errorf("rex: %s is a temporary go run binary; install a built one (go build or go install), or set App.Command", exe)
-	}
-	return exe, nil
-}
-
-type serverAction struct {
-	Name   string `json:"name"`
-	Title  string `json:"title"`
-	Source string `json:"source"`
-}
-
-func (a *App) serverActions(ctx context.Context) (map[string]serverAction, error) {
-	out, err := a.Client.run(ctx, nil, "actions", "--json")
-	if err != nil {
-		return nil, err
-	}
-	var res struct{ Actions []serverAction }
-	if err := json.Unmarshal(out, &res); err != nil {
-		return nil, fmt.Errorf("rex: decoding actions: %w", err)
-	}
-	m := make(map[string]serverAction, len(res.Actions))
-	for _, s := range res.Actions {
-		m[s.Name] = s
-	}
-	return m, nil
-}
-
 // registryModule returns a Lua module that returns r. r travels as JSON in a
 // long string, so nothing in it is ever run as Lua.
 func registryModule(r registry) ([]byte, error) {
@@ -403,19 +294,5 @@ func registryModule(r registry) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	eq := ""
-	for bytes.Contains(data, []byte("]"+eq+"]")) {
-		eq += "="
-	}
-	return fmt.Appendf(nil, "-- Written by rex-sdk-go for %s. Do not edit; uninstall the app to remove it.\nreturn rex.json.decode([%s[\n%s\n]%s])\n", r.Name, eq, data, eq), nil
-}
-
-func readRegistry(module []byte) (registry, error) {
-	var r registry
-	i, j := bytes.IndexByte(module, '{'), bytes.LastIndexByte(module, '}')
-	if i < 0 || j < i {
-		return r, errors.New("rex: no registry in module")
-	}
-	err := json.Unmarshal(module[i:j+1], &r)
-	return r, err
+	return fmt.Appendf(nil, "-- Written by rex-sdk-go for %s each time Rex loads its configuration. Do not edit.\nreturn rex.json.decode(%s)\n", r.Name, luaString("\n"+string(data)+"\n")), nil
 }
