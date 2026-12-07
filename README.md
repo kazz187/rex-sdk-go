@@ -186,3 +186,7 @@ server's init.lua, on the server's machine: Rex runs it there.
 go test ./...                                          # no Rex needed
 REXSDK_INTEGRATION=1 go test -run TestIntegration .    # starts a private Rex server
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
